@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tableau de bord ascenseurs</title>
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<style>
+/* Concept : coupe d'un immeuble de 8 étages à gauche, instruments de contrôle à droite.
+   Teintes : béton chaud (fond), acier bleu (cabines), ambre (appels en attente), vert menthe (bon), corail (alerte). */
+:root{
+  --bg:#eef0f2; --panel:#ffffff; --ink:#1b2430; --mute:#5e6b7a; --line:#d5dbe2;
+  --steel:#2f5d8a; --steel2:#6b8fb3; --amber:#d98a00; --good:#1f8f6a; --bad:#c8443b;
+  --h0:#e8eef5; --h1:#fff1cf; --h2:#ffb454; --h3:#e8643a;
+  --font:"Inter","Segoe UI",system-ui,sans-serif; --mono:"JetBrains Mono",Consolas,monospace;
+}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
+  --bg:#12171d; --panel:#1a212a; --ink:#e6ebf1; --mute:#93a0af; --line:#2c3642;
+  --steel:#5a9bd6; --steel2:#3b6a94; --amber:#f0b03a; --good:#46c79a; --bad:#ef7a70;
+  --h0:#222c38; --h1:#4a4020; --h2:#a8681f; --h3:#d9552f; color-scheme:dark}}
+:root[data-theme="dark"]{
+  --bg:#12171d; --panel:#1a212a; --ink:#e6ebf1; --mute:#93a0af; --line:#2c3642;
+  --steel:#5a9bd6; --steel2:#3b6a94; --amber:#f0b03a; --good:#46c79a; --bad:#ef7a70;
+  --h0:#222c38; --h1:#4a4020; --h2:#a8681f; --h3:#d9552f; color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--font);font-size:14px}
+header{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;padding:14px 16px}
+h1{font-size:18px;margin:0;font-weight:650;letter-spacing:.01em}
+h2{font-size:12px;margin:0 0 10px;text-transform:uppercase;letter-spacing:.09em;color:var(--mute);font-weight:600}
+.bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.pill{font-family:var(--mono);font-size:12px;padding:4px 10px;border-radius:99px;border:1px solid var(--line);background:var(--panel)}
+.pill.ok{color:var(--good);border-color:var(--good)} .pill.ko{color:var(--bad);border-color:var(--bad)}
+button{font:inherit;font-size:12px;padding:5px 12px;border-radius:6px;border:1px solid var(--line);background:var(--panel);color:var(--ink);cursor:pointer}
+button:hover{border-color:var(--steel)} button.on{background:var(--steel);color:#fff;border-color:var(--steel)}
+main{display:grid;grid-template-columns:minmax(300px,380px) 1fr;gap:14px;padding:0 16px 24px;align-items:start}
+@media(max-width:820px){main{grid-template-columns:1fr}}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;min-width:0}
+.col{display:flex;flex-direction:column;gap:14px;min-width:0}
+/* coupe de l'immeuble */
+.immeuble{position:relative;height:440px;margin-top:28px;display:grid;grid-template-columns:34px 1fr 1fr 70px;gap:0}
+.etages{position:relative}
+.niv{position:absolute;left:0;right:0;height:55px;border-top:1px dashed var(--line);font-family:var(--mono);font-size:12px;color:var(--mute);display:flex;align-items:center}
+.puits{position:relative;border-left:1px solid var(--line);border-right:1px solid var(--line);background:linear-gradient(var(--h0),var(--h0));margin:0 4px}
+.puits .nom{position:absolute;top:-2px;left:0;right:0;text-align:center;font-size:11px;color:var(--mute);transform:translateY(-100%)}
+.cab{position:absolute;left:12%;right:12%;height:47px;margin-top:4px;border-radius:5px;background:var(--steel);color:#fff;
+  font-family:var(--mono);font-size:11px;display:flex;flex-direction:column;align-items:center;justify-content:center;
+  transition:top .9s linear;box-shadow:0 2px 6px rgba(0,0,0,.25)}
+.cab.mv{background:var(--steel2)} .cab .fl{font-size:15px;font-weight:700}
+.cab.ouv{background:var(--good)} .cab.pb{background:var(--bad)}
+.paliers{position:relative}
+.pal{position:absolute;left:6px;right:0;height:55px;display:flex;align-items:center;gap:4px}
+.fl-btn{width:26px;height:22px;border-radius:5px;border:1px solid var(--line);color:var(--line);display:grid;place-items:center;font-size:11px}
+.fl-btn.on{background:var(--amber);border-color:var(--amber);color:#1b1400;font-weight:700}
+.cible{position:absolute;right:2px;width:7px;height:7px;border-radius:50%;background:var(--amber);opacity:0}
+/* carte de chaleur */
+table.heat{border-collapse:separate;border-spacing:3px;width:100%;table-layout:fixed}
+.heat th{font-weight:500;font-size:11px;color:var(--mute);text-align:center}
+.heat td.cell{height:30px;border-radius:4px;text-align:center;font-family:var(--mono);font-size:11px;color:var(--ink);transition:background .5s}
+.heat td.lab{text-align:right;color:var(--mute);font-family:var(--mono);font-size:11px;padding-right:6px;width:40px}
+.legend{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--mute);margin-top:8px}
+.legend i{display:block;width:26px;height:8px;border-radius:2px}
+/* chiffres */
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:10px}
+.tile{padding:10px 12px;border:1px solid var(--line);border-radius:8px}
+.tile b{display:block;font-size:24px;font-weight:650;font-variant-numeric:tabular-nums}
+.tile span{font-size:11px;color:var(--mute)}
+#journal{height:200px;overflow:auto;font-family:var(--mono);font-size:12px;line-height:1.55;border:1px solid var(--line);border-radius:8px;padding:8px}
+#journal div{white-space:nowrap} #journal .t{color:var(--mute)} #journal .a{color:var(--amber)} #journal .s{color:var(--bad)} #journal .i{color:var(--steel)}
+table.res{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+.res th,.res td{padding:7px 8px;border-bottom:1px solid var(--line);text-align:right;font-size:13px}
+.res th:first-child,.res td:first-child{text-align:left} .res th{color:var(--mute);font-weight:500;font-size:11px;text-transform:uppercase;letter-spacing:.06em}
+.res td.g{color:var(--good);font-weight:650}
+.note{font-size:12px;color:var(--mute);margin:8px 0 0}
+.duo{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px}
+</style>
+</head>
+<body>
+<header>
+  <h1>Batterie d'ascenseurs · 8 étages · 2 cabines</h1>
+  <div class="bar">
+    <span id="etat" class="pill ko">hors ligne</span>
+    <button id="bdemo">Mode démonstration</button>
+    <button id="btheme">Thème</button>
+  </div>
+</header>
+<main>
+  <div class="col">
+    <section class="card">
+      <h2>Coupe de l'immeuble</h2>
+      <div class="immeuble" id="imm"></div>
+      <p class="note">Bouton orange = appel en attente. Cabine bleue = en mouvement, verte = portes ouvertes, rouge = sécurité.</p>
+    </section>
+  </div>
+  <div class="col">
+    <section class="card">
+      <h2>Attente des passagers (s simulées)</h2>
+      <div class="tiles">
+        <div class="tile"><b id="kMoy">–</b><span>attente moyenne</span></div>
+        <div class="tile"><b id="kMax">–</b><span>attente maximale</span></div>
+        <div class="tile"><b id="kN">0</b><span>appels servis</span></div>
+        <div class="tile"><b id="kPre">0</b><span>pré-positionnements IA</span></div>
+      </div>
+    </section>
+    <section class="card">
+      <div class="bar" style="justify-content:space-between;margin-bottom:6px">
+        <h2 style="margin:0">Demande prévue, 5 prochaines minutes</h2>
+        <div class="bar"><button id="bia" class="on">IA</button><button id="bref">Référence</button></div>
+      </div>
+      <table class="heat" id="heat"></table>
+      <div class="legend">faible <i style="background:var(--h0)"></i><i style="background:var(--h1)"></i><i style="background:var(--h2)"></i><i style="background:var(--h3)"></i> forte
+        <span style="margin-left:auto" id="fen">aucune prévision reçue</span></div>
+    </section>
+    <section class="card">
+      <h2>Journal des événements</h2>
+      <div id="journal"></div>
+    </section>
+    <section class="card">
+      <h2>Résultats : journée simulée complète, sans IA et avec IA</h2>
+      <table class="res">
+        <tr><th></th><th>Référence</th><th>Avec IA</th></tr>
+        <tr><td>Erreur de prévision (MAE)</td><td>0,4498</td><td class="g">0,4343</td></tr>
+        <tr><td>Attente moyenne (s)</td><td>4,4</td><td class="g">2,9</td></tr>
+        <tr><td>Attente à 95 % (s)</td><td>16</td><td class="g">13</td></tr>
+        <tr><td>Attente maximale (s)</td><td>105</td><td class="g">95</td></tr>
+        <tr><td>Énergie (étages parcourus / jour)</td><td>6 886</td><td>8 192</td></tr>
+      </table>
+      <p class="note">1 413 passagers par jour, 24 jours d'apprentissage, 6 jours de test. L'IA réduit l'attente, au prix d'environ 19 % de trajets en plus pour les pré-positionnements.</p>
+    </section>
+  </div>
+</main>
+<script>
+const PREFIX="asc_fr76", NIV=8, H=55;
+const $=id=>document.getElementById(id);
+const etat={A:{e:0,s:"REPOS",d:0,c:-1},B:{e:0,s:"REPOS",d:0,c:-1}};
+const attente={M:Array(8).fill(false),D:Array(8).fill(false)};
+let demande=null, mode="ia", nServis=0, nPre=0, demo=null, securite=false;
+let somme=0, maxA=0;
+
+/* ---- immeuble ---- */
+function haut(e){return (NIV-1-e)*H}
+(function bati(){
+  const imm=$("imm");
+  imm.innerHTML=`<div class="etages" id="eta"></div><div class="puits" id="pA"><div class="nom">Cabine A</div></div>
+    <div class="puits" id="pB"><div class="nom">Cabine B</div></div><div class="paliers" id="pal"></div>`;
+  for(let e=0;e<NIV;e++){
+    const n=document.createElement("div");n.className="niv";n.style.top=haut(e)+"px";n.textContent=e===0?"RDC":"Ét. "+e;$("eta").appendChild(n);
+    const p=document.createElement("div");p.className="pal";p.style.top=haut(e)+"px";
+    p.innerHTML=(e<NIV-1?`<div class="fl-btn" id="bm${e}">▲</div>`:`<div style="width:26px"></div>`)+(e>0?`<div class="fl-btn" id="bd${e}">▼</div>`:"");
+    $("pal").appendChild(p);
+  }
+  for(const c of ["A","B"]){const d=document.createElement("div");d.className="cab";d.id="c"+c;d.innerHTML=`<span>${c}</span><span class="fl" id="f${c}">0</span>`;$("p"+c).appendChild(d);}
+  imm.style.paddingTop="0";
+})();
+function dessine(){
+  for(const c of ["A","B"]){
+    const s=etat[c], el=$("c"+c);
+    el.style.top=haut(s.e)+"px";$("f"+c).textContent=s.e;
+    el.classList.toggle("mv",s.s==="DEPLACEMENT"||s.s==="FERMETURE");
+    el.classList.toggle("ouv",s.s==="OUVERTURE");
+    el.classList.toggle("pb",securite);
+  }
+  for(let e=0;e<NIV;e++){
+    const m=$("bm"+e),d=$("bd"+e);
+    if(m)m.classList.toggle("on",attente.M[e]);
+    if(d)d.classList.toggle("on",attente.D[e]);
+  }
+}
+/* ---- carte de chaleur : 14 clés (0..6 montée, 7..13 = descente étages 1..7) ---- */
+function bati_heat(){
+  let h="<tr><th></th><th>Montée ▲</th><th>Descente ▼</th></tr>";
+  for(let e=NIV-1;e>=0;e--)h+=`<tr><td class="lab">${e===0?"RDC":"Ét. "+e}</td><td class="cell" id="hM${e}"></td><td class="cell" id="hD${e}"></td></tr>`;
+  $("heat").innerHTML=h;
+}
+function couleur(v,max){const r=max>0?v/max:0;return r<.08?"var(--h0)":r<.35?"var(--h1)":r<.7?"var(--h2)":"var(--h3)"}
+function heat(){
+  if(!demande){for(let e=0;e<NIV;e++)for(const s of["M","D"]){const c=$("h"+s+e);if(c){c.style.background="var(--h0)";c.textContent=(s==="M"&&e===7)||(s==="D"&&e===0)?"":"–"}}return}
+  const v=demande[mode==="ia"?"ia":"reference"], max=Math.max(0.0001,...v);
+  for(let e=0;e<NIV;e++){
+    const m=e<=6?v[e]:null, d=e>=1?v[6+e]:null;
+    for(const [s,x] of [["M",m],["D",d]]){const c=$("h"+s+e);if(!c)continue;
+      if(x===null){c.style.background="transparent";c.textContent="";continue}
+      c.style.background=couleur(x,max);c.textContent=x.toFixed(2)}
+  }
+  $("fen").textContent="fenêtre "+demande.fenetre+" · "+Math.round(demande.duree_s)+" s simulées";
+}
+/* ---- journal ---- */
+function log(txt,cls){
+  const j=$("journal"),d=document.createElement("div"),t=new Date().toLocaleTimeString("fr-FR");
+  d.innerHTML=`<span class="t">${t}</span> <span class="${cls||""}">${txt}</span>`;j.appendChild(d);
+  while(j.children.length>200)j.removeChild(j.firstChild);j.scrollTop=j.scrollHeight;
+}
+/* ---- messages ---- */
+function traite(topic,txt){
+  const s=topic.startsWith(PREFIX+"/")?topic.slice(PREFIX.length+1):topic, p=s.split("/");
+  if(s==="repartiteur/vie")return;
+  if(p[0]==="cabines"&&p[2]==="etat"){
+    const [e,nom,dir,cible]=txt.split(",");const c=p[1];if(!etat[c])return;
+    const avant=etat[c].s;etat[c]={e:+e,s:nom,d:+dir,c:+cible};
+    if(nom==="OUVERTURE"){attente.M[+e]=false;attente.D[+e]=false}
+    if(nom!==avant&&["FERMETURE","OUVERTURE","REPOS"].includes(nom))log(`Cabine ${c} · étage ${e} · ${nom.toLowerCase()}`);
+  }else if(s==="paliers/appels"){
+    const [e,sens]=txt.split(",");attente[sens.trim()][+e]=true;log(`Appel palier étage ${e} ${sens.trim()==="M"?"▲":"▼"}`,"a");
+  }else if(s==="repartiteur/affectations"){
+    const [c,e]=txt.split(",");log(`Répartiteur : cabine ${c} → étage ${e}`,"i");
+  }else if(p[0]==="securite"){
+    securite=!/normal|ok|^0$/i.test(txt.trim());log("Sécurité : "+txt,"s");
+  }else if(s==="statistiques/attente"){
+    const f=txt.split(",");const att=+f[3];
+    if(f.length>=6){$("kMoy").textContent=(+f[4]).toFixed(1);$("kMax").textContent=(+f[5]).toFixed(1);nServis=f[6]?+f[6]:nServis+1}
+    else{somme+=att;nServis++;maxA=Math.max(maxA,att);$("kMoy").textContent=(somme/nServis).toFixed(1);$("kMax").textContent=maxA.toFixed(1)}
+    $("kN").textContent=nServis;log(`Attente étage ${f[0]} ${f[1]}, cabine ${f[2]} : ${att.toFixed(1)} s`);
+  }else if(s==="ia/demande"){
+    if(!txt)return;try{demande=JSON.parse(txt);heat();log("Nouvelle prévision de demande","i")}catch(_){}
+  }else if(s==="ia/preposition"){
+    nPre++;$("kPre").textContent=nPre;const [e,sens]=txt.split(",");log(`IA : pré-positionnement vers étage ${e} ${sens}`,"i");
+  }
+  dessine();
+}
+/* ---- connexion ---- */
+let client=null;
+function connecte(){
+  if(typeof mqtt==="undefined"){log("Bibliothèque MQTT non chargée (connexion internet ?)","s");return}
+  client=mqtt.connect("wss://broker.hivemq.com:8884/mqtt",{reconnectPeriod:3000});
+  client.on("connect",()=>{$("etat").textContent="en ligne";$("etat").className="pill ok";client.subscribe(PREFIX+"/#");log("Connecté au broker")});
+  client.on("close",()=>{$("etat").textContent="hors ligne";$("etat").className="pill ko"});
+  client.on("message",(t,m)=>{if(!demo)traite(t,m.toString())});
+}
+/* ---- démonstration (sans Wokwi) ---- */
+function lanceDemo(){
+  if(demo){clearInterval(demo);demo=null;$("bdemo").classList.remove("on");return}
+  $("bdemo").classList.add("on");
+  demande={fenetre:12,duree_s:20,reference:[.9,.2,.1,.1,.1,.05,.1,.05,.2,.1,.1,.15,.1,.3],ia:[1.1,.15,.1,.1,.1,.05,.1,.04,.25,.1,.1,.1,.08,.28]};heat();
+  let tk=0;
+  demo=setInterval(()=>{
+    tk++;
+    for(const c of["A","B"]){
+      const s=etat[c];
+      if(s.c>=0&&s.e!==s.c){traite(PREFIX+"/cabines/"+c+"/etat",`${s.e+Math.sign(s.c-s.e)},DEPLACEMENT,${Math.sign(s.c-s.e)},${s.c},${tk}`)}
+      else if(s.c>=0){traite(PREFIX+"/cabines/"+c+"/etat",`${s.e},OUVERTURE,0,-1,${tk}`);
+        traite(PREFIX+"/statistiques/attente",`${s.e},M,${c},${(1+Math.random()*3).toFixed(1)}`)}
+      else if(s.s==="OUVERTURE"){traite(PREFIX+"/cabines/"+c+"/etat",`${s.e},REPOS,0,-1,${tk}`)}
+    }
+    if(tk%4===0){const e=Math.floor(Math.random()*8),sens=e===0?"M":e===7?"D":Math.random()<.5?"M":"D";
+      traite(PREFIX+"/paliers/appels",`${e},${sens}`);
+      const c=Math.abs(etat.A.e-e)<=Math.abs(etat.B.e-e)?"A":"B";
+      traite(PREFIX+"/repartiteur/affectations",`${c},${e}`);etat[c].c=e;etat[c].s="DEPLACEMENT"}
+  },900);
+}
+$("bdemo").onclick=lanceDemo;
+$("bia").onclick=()=>{mode="ia";$("bia").classList.add("on");$("bref").classList.remove("on");heat()};
+$("bref").onclick=()=>{mode="ref";$("bref").classList.add("on");$("bia").classList.remove("on");heat()};
+$("btheme").onclick=()=>{const r=document.documentElement,d=r.dataset.theme==="dark"||(!r.dataset.theme&&matchMedia("(prefers-color-scheme:dark)").matches);r.dataset.theme=d?"light":"dark"};
+bati_heat();heat();dessine();connecte();
+</script>
+</body>
+</html>
